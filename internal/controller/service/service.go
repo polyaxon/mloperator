@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -358,9 +359,59 @@ func (r *ServiceReconciler) handleCulling(ctx context.Context, instance *apiv1.S
 	return nil, r.delete(ctx, instance)
 }
 
+const (
+	activityProbeTimeout = 10 * time.Second
+	// activityProbeMaxBodyBytes caps the decoded probe response; status payloads are ~150 bytes
+	activityProbeMaxBodyBytes = 64 << 10
+)
+
 type HttpStatus struct {
 	LastActivity string `json:"last_activity"`
 	Started      string `json:"started"`
+}
+
+// newActivityProbeClient returns a client that never follows redirects,
+// so a probe response cannot move the fetch outside the service
+func newActivityProbeClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// fetchLastActivity reads at most activityProbeMaxBodyBytes of the decoded body and rejects larger responses
+func fetchLastActivity(ctx context.Context, client *http.Client, url string) (time.Time, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return time.Time{}, fmt.Errorf("http api returned status: %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, activityProbeMaxBodyBytes+1))
+	if err != nil {
+		return time.Time{}, err
+	}
+	if len(body) > activityProbeMaxBodyBytes {
+		return time.Time{}, fmt.Errorf("http api response exceeds %d bytes", activityProbeMaxBodyBytes)
+	}
+
+	var status HttpStatus
+	if err := json.Unmarshal(body, &status); err != nil {
+		return time.Time{}, err
+	}
+
+	return time.Parse(time.RFC3339, status.LastActivity)
 }
 
 func (r *ServiceReconciler) checkHttpActivity(ctx context.Context, instance *apiv1.Service, probe *apiv1.ActivityProbeHttp) (time.Time, error) {
@@ -440,37 +491,5 @@ func (r *ServiceReconciler) checkHttpActivity(ctx context.Context, instance *api
 
 	log.V(1).Info("Checking HTTP activity", "url", url)
 
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return time.Time{}, err
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Error(err, "HTTP request failed", "url", url, "timeout", client.Timeout)
-		return time.Time{}, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	log.V(1).Info("HTTP response received", "status", resp.StatusCode, "url", url)
-
-	if resp.StatusCode != http.StatusOK {
-		return time.Time{}, fmt.Errorf("http api returned status: %d", resp.StatusCode)
-	}
-
-	var status HttpStatus
-	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
-		return time.Time{}, err
-	}
-
-	lastActivity, err := time.Parse(time.RFC3339, status.LastActivity)
-	if err != nil {
-		return time.Time{}, err
-	}
-
-	return lastActivity, nil
+	return fetchLastActivity(ctx, newActivityProbeClient(activityProbeTimeout), url)
 }
